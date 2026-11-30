@@ -152,7 +152,7 @@ def parse_live_player_page(html):
             "url": f"https://www.youtube.com/watch?v={video_id}"}
 
 
-BOT_BUILD = "2026.11.30-notification-images"
+BOT_BUILD = "2026.11.30-restart-state"
 
 # ========== CONFIG (ENV) ==========
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -632,9 +632,9 @@ def parse_kick_created_at(s: str | None) -> datetime | None:
     if not s:
         return None
     try:
-        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
-        return dt.replace(tzinfo=timezone.utc)
-    except Exception:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
         return None
 
 def reset_stream_session(st: dict) -> None:
@@ -1612,13 +1612,43 @@ def ensure_session_started(st: dict, kick: dict, any_live: bool, force: bool = F
     if not st.get("started_at"):
         st["started_at"] = now_utc().isoformat()
 
-def is_new_after_restart(st: dict, any_live: bool, now_ts: int) -> bool:
+def is_new_after_restart(st: dict, any_live: bool, now_ts: int, kick: dict | None = None) -> bool:
     if not any_live:
         return False
+    last_live = int(st.get("last_any_live_ts") or 0)
+    kick_started = parse_kick_created_at((kick or {}).get("created_at"))
+    # A long bot outage is not an offline interval of the broadcaster.
+    if st.get("any_live") and last_live and (kick or {}).get("live") and kick_started:
+        if kick_started.timestamp() <= last_live:
+            return False
     if not st.get("started_at") or not st.get("any_live"):
         return True
-    last_live = int(st.get("last_any_live_ts") or 0)
     return bool(last_live and now_ts - last_live >= NEW_STREAM_AFTER_GAP_SEC)
+
+
+def announce_start_on_boot(st: dict, kick: dict, any_live: bool, now_ts: int) -> bool:
+    if not is_new_after_restart(st, any_live, now_ts, kick):
+        return False
+    # Persisted offline observation proves a transition. Empty state does not.
+    if st.get("last_platform_poll_ts") and not st.get("any_live"):
+        return True
+    started = parse_kick_created_at(kick.get("created_at")) if kick.get("live") else None
+    if started:
+        last_live = int(st.get("last_any_live_ts") or 0)
+        return (bool(last_live and started.timestamp() > last_live)
+                or 0 <= now_ts - started.timestamp() <= START_DEDUP_SEC)
+    return False
+
+
+def image_error_detail(exc: Exception) -> str:
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            description = response.json().get("description", "")
+            return f"HTTP {response.status_code}: {_mask_secrets(str(description))[:250]}"
+        except Exception:
+            return f"HTTP {response.status_code}"
+    return type(exc).__name__
 
 def remember_media(st: dict, kick: dict, vk: dict, yt: dict) -> None:
     for key, sample in (("kick", kick), ("vk", vk), ("yt", yt)):
@@ -1677,7 +1707,7 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
             elif source == "vk":
                 shot = screenshot_from_vk_page(VK_PUBLIC_URL, command_mode=command)
         except Exception as e:
-            log_line(f"Image capture {source} failed: {type(e).__name__}")
+            log_line(f"Image capture {source} failed: {image_error_detail(e)}")
         cached = _shot_cache_get(source)
         candidates = [shot]
         if cached and cached[0] != shot:
@@ -1689,7 +1719,7 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
                 upload(chat_id, thread_id, image, caption, filename=f"live_{ts()}.jpg", **kwargs)
                 return True
             except Exception as e:
-                log_line(f"Image upload {source} failed: {type(e).__name__}")
+                log_line(f"Image upload {source} failed: {image_error_detail(e)}")
         thumb = sample.get("thumb")
         if source == "yt" and not thumb and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
@@ -1702,12 +1732,12 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
             upload(chat_id, thread_id, image, caption, filename=f"preview_{ts()}.jpg", **kwargs)
             return True
         except Exception as e:
-            log_line(f"Preview upload {source} failed: {type(e).__name__}")
+            log_line(f"Preview upload {source} failed: {image_error_detail(e)}")
         try:
             send_url(chat_id, thread_id, thumb, caption, **kwargs)
             return True
         except Exception as e:
-            log_line(f"Preview URL {source} failed: {type(e).__name__}")
+            log_line(f"Preview URL {source} failed: {image_error_detail(e)}")
     log_line("Live picture unavailable on all active platforms; sending text")
     return False
 
@@ -2089,7 +2119,8 @@ def main_loop():
     log_line(f"INIT: Kick live={kick0.get('live')}, VK live={vk0.get('live')}, YT live={yt0.get('live')}, any_live={any_live0}")
     
     # Флаг: является ли этот стрим "новым" с точки зрения бота
-    is_new_stream = is_new_after_restart(previous_boot_state, any_live0, ts())
+    is_new_stream = is_new_after_restart(previous_boot_state, any_live0, ts(), kick0)
+    boot_start = announce_start_on_boot(previous_boot_state, kick0, any_live0, ts())
     
     # Инициализация состояния с проверкой старой сессии
     with STATE_LOCK:
@@ -2122,8 +2153,7 @@ def main_loop():
         
         if any_live0:
             ensure_session_started(st, kick0, any_live0)
-            if is_new_stream:
-                st["pending_start"] = True
+            st["pending_start"] = boot_start
             st["end_streak"] = 0
             st["transition_streak"] = 0
             st["last_any_live_ts"] = ts()
@@ -2174,14 +2204,14 @@ def main_loop():
                 with STATE_LOCK:
                     st = load_state()
                 # Если это новый стрим - отправляем как СТАРТ, иначе как "уже идет"
-                if is_new_stream:
+                if boot_start:
                     send_status_with_screen("🚨🚨 🧩 Глад Валакас запустил паток! 🚨🚨", st, kick0, vk0, yt=yt0)
                 else:
                     send_status_with_screen("ℹ️ Паток уже идёт (после рестарта)", st, kick0, vk0, yt=yt0)
                 with STATE_LOCK:
                     st = load_state()
                     st["last_boot_status_ts"] = ts()
-                    if is_new_stream:
+                    if boot_start:
                         st["last_start_sent_ts"] = ts()
                         st["last_change_sent_ts"] = ts()
                         st["last_platform_toggle_ts"] = ts()
