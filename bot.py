@@ -152,7 +152,7 @@ def parse_live_player_page(html):
             "url": f"https://www.youtube.com/watch?v={video_id}"}
 
 
-BOT_BUILD = "2026.09.30-kick-image-fallback"
+BOT_BUILD = "2026.11.30-notification-images"
 
 # ========== CONFIG (ENV) ==========
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -1272,7 +1272,9 @@ def kick_fetch() -> dict:
         created_at = ls.get("created_at")
         thumb = None
         th = ls.get("thumbnail") or {}
-        if isinstance(th, dict):
+        if isinstance(th, str):
+            thumb = th
+        elif isinstance(th, dict):
             thumb = th.get("url") or th.get("src") or None
         if not thumb:
             thumb = ls.get("thumbnail_url") or None
@@ -1641,86 +1643,81 @@ def platform_transition_descriptions(st: dict, kick: dict, vk: dict, yt: dict) -
             events.append(label + " отключен")
     return events
 
+def _preview_jpeg(image: bytes) -> bytes:
+    """Kick can return WebP, which Telegram sendPhoto may reject."""
+    if image.startswith(b"\xff\xd8") or image.startswith(b"\x89PNG"):
+        return image
+    try:
+        p = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+            input=image, capture_output=True, timeout=5)
+        if p.returncode == 0 and p.stdout:
+            return p.stdout
+    except Exception:
+        pass
+    return image
+
+
+def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
+                      chat_id: int, thread_id: int | None, reply_to: int | None,
+                      command: bool = False) -> bool:
+    """Same image priority and independent fallbacks for every live message."""
+    yt = yt or {}
+    video_id = yt.get("video_id") or ""
+    upload = tg_send_photo_upload_to_cmd if command else tg_send_photo_upload_to
+    send_url = tg_send_photo_url_to_cmd if command else tg_send_photo_url_to
+    kwargs = {"reply_to": reply_to, "youtube_video_id": video_id}
+    for source, sample in (("kick", kick), ("yt", yt), ("vk", vk)):
+        if not sample.get("live"):
+            continue
+        shot = None
+        try:
+            if source == "kick" and sample.get("playback_url"):
+                shot = screenshot_from_m3u8_fast(sample["playback_url"])
+            elif source == "vk":
+                shot = screenshot_from_vk_page(VK_PUBLIC_URL, command_mode=command)
+        except Exception as e:
+            log_line(f"Image capture {source} failed: {type(e).__name__}")
+        cached = _shot_cache_get(source)
+        candidates = [shot]
+        if cached and cached[0] != shot:
+            candidates.append(cached[0])
+        for image in candidates:
+            if not image:
+                continue
+            try:
+                upload(chat_id, thread_id, image, caption, filename=f"live_{ts()}.jpg", **kwargs)
+                return True
+            except Exception as e:
+                log_line(f"Image upload {source} failed: {type(e).__name__}")
+        thumb = sample.get("thumb")
+        if source == "yt" and not thumb and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        if source == "vk" and not VK_PREVIEW_FALLBACK:
+            thumb = None
+        if not thumb:
+            continue
+        try:
+            image = _preview_jpeg(download_image(thumb))
+            upload(chat_id, thread_id, image, caption, filename=f"preview_{ts()}.jpg", **kwargs)
+            return True
+        except Exception as e:
+            log_line(f"Preview upload {source} failed: {type(e).__name__}")
+        try:
+            send_url(chat_id, thread_id, thumb, caption, **kwargs)
+            return True
+        except Exception as e:
+            log_line(f"Preview URL {source} failed: {type(e).__name__}")
+    log_line("Live picture unavailable on all active platforms; sending text")
+    return False
+
+
 def send_status_with_screen_to(prefix: str, st: dict, kick: dict, vk: dict, chat_id: int, thread_id: int | None, reply_to: int | None, yt: dict = None) -> None:
-    yt_video_id = (yt or {}).get("video_id") or ""
+    video_id = (yt or {}).get("video_id") or ""
     caption = build_caption(prefix, st, kick, vk, yt)
-    tg_send_chat_action(chat_id, thread_id, "upload_photo")
-    shot = None
-    
-    # Сначала пробуем Kick скриншот из HLS потока
-    if kick.get("live"):
-        playback_url = kick.get("playback_url")
-        if playback_url:
-            shot = screenshot_from_m3u8(playback_url)
-            if not shot:
-                time.sleep(3)
-                shot = screenshot_from_m3u8(playback_url)
-    
-    # Если Kick скриншот не получился, пробуем VK
-    if not shot and vk.get("live"):
-        shot = screenshot_from_vk_page(VK_PUBLIC_URL)
-    
-    # Если есть скриншот - отправляем его
-    if shot:
-        try:
-            tg_send_photo_upload_to(chat_id, thread_id, shot, caption, filename=f"live_{ts()}.jpg", reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception as e:
-            log_line(f"Screenshot send failed, trying text fallback: {e}")
-    
-    # Fallback: загружаем превью через download_image (более надежно)
-    if kick.get("live") and kick.get("thumb"):
-        try:
-            img = download_image(kick["thumb"])
-            tg_send_photo_upload_to(chat_id, thread_id, img, caption, filename=f"thumb_{ts()}.jpg", reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception:
-            pass
-    if VK_PREVIEW_FALLBACK and vk.get("live") and vk.get("thumb"):
-        try:
-            img = download_image(vk["thumb"])
-            tg_send_photo_upload_to(chat_id, thread_id, img, caption, filename=f"thumb_{ts()}.jpg", reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception:
-            pass
-    if yt is not None and yt.get("live") and yt.get("thumb"):
-        try:
-            img = download_image(yt["thumb"])
-            tg_send_photo_upload_to(chat_id, thread_id, img, caption, filename=f"thumb_{ts()}.jpg", reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception:
-            pass
-    
-    # Last fallback: URL фото (без загрузки)
-    if kick.get("live") and kick.get("thumb"):
-        try:
-            tg_send_photo_url_to(chat_id, thread_id, kick["thumb"], caption, reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception as e:
-            log_line(f"Kick photo URL send failed: {e}")
-    if VK_PREVIEW_FALLBACK and vk.get("live") and vk.get("thumb"):
-        try:
-            tg_send_photo_url_to(chat_id, thread_id, vk["thumb"], caption, reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception as e:
-            log_line(f"VK photo URL send failed: {e}")
-    if yt is not None and yt.get("live") and yt.get("thumb"):
-        try:
-            tg_send_photo_url_to(chat_id, thread_id, yt["thumb"], caption, reply_to=reply_to, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception as e:
-            log_line(f"YouTube photo URL send failed: {e}")
-    
-    # Вообще без картинки
-    tg_send_to(chat_id, thread_id, caption, reply_to=reply_to, youtube_video_id=yt_video_id)
-    maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
+    if not send_live_picture(caption, kick, vk, yt, chat_id, thread_id, reply_to):
+        tg_send_to(chat_id, thread_id, caption, reply_to=reply_to, youtube_video_id=video_id)
+    maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=video_id)
 
 def build_change_caption(st: dict, kick: dict, vk: dict, kick_title_changed: bool, kick_cat_changed: bool, vk_title_changed: bool, vk_cat_changed: bool, yt: dict = None, yt_title_changed: bool = False) -> str:
     lines: list[str] = []
@@ -1791,89 +1788,18 @@ def build_change_caption(st: dict, kick: dict, vk: dict, kick_title_changed: boo
     return "\n".join(lines)
 
 def send_caption_with_screen(caption: str, st: dict, kick: dict, vk: dict, yt: dict = None) -> None:
-    yt_video_id = (yt or {}).get("video_id") or ""
-    shot = None
-    if kick.get("live"):
-        playback_url = kick.get("playback_url")
-        if playback_url:
-            shot = screenshot_from_m3u8_fresh(playback_url)
-    if not shot and vk.get("live"):
-        shot = screenshot_from_vk_page(VK_PUBLIC_URL)
-    
-    if shot:
-        try:
-            tg_send_photo_upload_to(GROUP_ID, TOPIC_ID, shot, caption, filename=f"change_{ts()}.jpg", reply_to=None, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        except Exception as e:
-            log_line(f"Fresh screenshot upload failed, fallback: {e}")
-    try:
-        if kick.get("live") and kick.get("thumb"):
-            img = download_image(kick["thumb"])
-            tg_send_photo_upload_to(GROUP_ID, TOPIC_ID, img, caption, filename=f"thumb_{ts()}.jpg", reply_to=None, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        if VK_PREVIEW_FALLBACK and vk.get("live") and vk.get("thumb"):
-            img = download_image(vk["thumb"])
-            tg_send_photo_upload_to(GROUP_ID, TOPIC_ID, img, caption, filename=f"thumb_{ts()}.jpg", reply_to=None, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-        if yt is not None and yt.get("live") and yt.get("thumb"):
-            img = download_image(yt["thumb"])
-            tg_send_photo_upload_to(GROUP_ID, TOPIC_ID, img, caption, filename=f"thumb_{ts()}.jpg", reply_to=None, youtube_video_id=yt_video_id)
-            maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=yt_video_id)
-            return
-    except Exception:
-        pass
-    tg_send_main_and_maybe_pubg(caption, st, kick, youtube_video_id=yt_video_id)
+    video_id = (yt or {}).get("video_id") or ""
+    if send_live_picture(caption, kick, vk, yt, GROUP_ID, TOPIC_ID, None):
+        maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=video_id)
+    else:
+        tg_send_main_and_maybe_pubg(caption, st, kick, youtube_video_id=video_id)
+
 
 def send_status_with_screen_to_cmd(prefix: str, st: dict, kick: dict, vk: dict, chat_id: int, thread_id: int | None, reply_to: int | None, yt: dict = None) -> None:
-    """Called from a reply worker; a failed photo always falls back to text."""
-    yt_video_id = (yt or {}).get("video_id") or ""
     caption = build_caption(prefix, st, kick, vk, yt)
-    for source, sample in (("kick", kick), ("yt", yt or {}), ("vk", vk)):
-        if not sample.get("live"):
-            continue
-        try:
-            if source == "yt":
-                thumb = sample.get("thumb")
-                if not thumb and yt_video_id and re.fullmatch(r"[A-Za-z0-9_-]{11}", yt_video_id):
-                    thumb = f"https://i.ytimg.com/vi/{yt_video_id}/hqdefault.jpg"
-                if thumb:
-                    tg_send_photo_url_to_cmd(chat_id, thread_id, thumb, caption,
-                        reply_to=reply_to, youtube_video_id=yt_video_id)
-                    return
-                continue
-            cached = _shot_cache_get(source)
-            shot = cached[0] if cached else None
-            if not shot and source == "kick" and sample.get("playback_url"):
-                shot = screenshot_from_m3u8_fast(sample["playback_url"])
-            if not shot and source == "vk":
-                shot = screenshot_from_vk_page(VK_PUBLIC_URL, command_mode=True)
-            if shot:
-                tg_send_photo_upload_to_cmd(chat_id, thread_id, shot, caption,
-                    filename=f"live_{ts()}.jpg", reply_to=reply_to, youtube_video_id=yt_video_id)
-                return
-            if source == "kick" and sample.get("thumb"):
-                # Only the active livestream thumbnail, never a profile image.
-                preview_caption = caption + "\n🖼 Превью текущего эфира Kick"
-                try:
-                    img = download_image(sample["thumb"])
-                    if ffmpeg_available():
-                        converted = subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
-                            "-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe",
-                            "-vcodec", "mjpeg", "pipe:1"], input=img, capture_output=True, timeout=5)
-                        if converted.returncode == 0 and converted.stdout:
-                            img = converted.stdout
-                    tg_send_photo_upload_to_cmd(chat_id, thread_id, img, preview_caption,
-                        filename=f"kick_preview_{ts()}.jpg", reply_to=reply_to, youtube_video_id=yt_video_id)
-                except Exception:
-                    tg_send_photo_url_to_cmd(chat_id, thread_id, sample["thumb"], preview_caption,
-                        reply_to=reply_to, youtube_video_id=yt_video_id)
-                return
-        except Exception as e:
-            log_line(f"Command picture from {source} failed; trying next platform: {e}")
-    tg_send_to_cmd(chat_id, thread_id, caption, reply_to=reply_to, youtube_video_id=yt_video_id)
+    if not send_live_picture(caption, kick, vk, yt, chat_id, thread_id, reply_to, command=True):
+        tg_send_to_cmd(chat_id, thread_id, caption, reply_to=reply_to,
+                       youtube_video_id=(yt or {}).get("video_id") or "")
 
 STATUS_REPLY_SLOTS = threading.BoundedSemaphore(2)
 
