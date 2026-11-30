@@ -152,7 +152,7 @@ def parse_live_player_page(html):
             "url": f"https://www.youtube.com/watch?v={video_id}"}
 
 
-BOT_BUILD = "2026.11.30-restart-state"
+BOT_BUILD = "2026.11.30-image-url-fix"
 
 # ========== CONFIG (ENV) ==========
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -1068,7 +1068,7 @@ def tg_send_main_and_maybe_pubg(text: str, st: dict, kick: dict, youtube_video_i
     maybe_send_to_pubg_topic(text, st, kick, youtube_video_id=video_id or "")
 
 def tg_send_photo_url_to(chat_id: int, thread_id: int | None, photo_url: str, caption: str, reply_to: int | None = None, youtube_video_id: str | None = None) -> int:
-    payload = {"chat_id": chat_id, "photo": bust(photo_url), "caption": caption[:1024], "parse_mode": "HTML"}
+    payload = {"chat_id": chat_id, "photo": photo_url, "caption": caption[:1024], "parse_mode": "HTML"}
     if thread_id is not None:
         payload["message_thread_id"] = int(thread_id)
     if reply_to is not None:
@@ -1093,8 +1093,9 @@ def tg_send_photo_upload_to(chat_id: int, thread_id: int | None, image_bytes: by
     return int(out["result"]["message_id"])
 
 def download_image(url: str) -> bytes:
-    u = bust(url) or url
-    headers = {"User-Agent": UA, "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Cache-Control": "no-cache", "Pragma": "no-cache"}
+    # CDN signatures and image transformation URLs must remain byte-for-byte intact.
+    u = url
+    headers = {"User-Agent": UA, "Accept": "image/jpeg,image/png,image/webp,image/*;q=0.8", "Cache-Control": "no-cache", "Pragma": "no-cache"}
     r = http_request_ext("GET", u, headers=headers, timeout=25)
     return r.content
 
@@ -1117,7 +1118,7 @@ def tg_send_to_cmd(chat_id: int, thread_id: int | None, text: str, reply_to: int
     return int(res["message_id"])
 
 def tg_send_photo_url_to_cmd(chat_id: int, thread_id: int | None, photo_url: str, caption: str, reply_to: int | None = None, youtube_video_id: str | None = None) -> int:
-    payload = {"chat_id": chat_id, "photo": bust(photo_url), "caption": caption[:1024], "parse_mode": "HTML"}
+    payload = {"chat_id": chat_id, "photo": photo_url, "caption": caption[:1024], "parse_mode": "HTML"}
     if thread_id is not None:
         payload["message_thread_id"] = int(thread_id)
     if reply_to is not None:
