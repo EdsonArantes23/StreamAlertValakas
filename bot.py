@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urljoin, urlsplit
 import sqlite3
 from contextlib import closing, contextmanager
 from html import unescape
@@ -155,7 +156,7 @@ def parse_live_player_page(html):
             "url": f"https://www.youtube.com/watch?v={video_id}"}
 
 
-BOT_BUILD = "2026.12.10-live-photo"
+BOT_BUILD = "2026.12.10-kick-frame-v2"
 
 # ========== CONFIG (ENV) ==========
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -234,6 +235,12 @@ LOOP_CRASH_SLEEP = int(os.getenv("LOOP_CRASH_SLEEP", "2"))
 FFMPEG_ENABLED = os.getenv("FFMPEG_ENABLED", "1").strip() not in {"0", "false", "False"}
 VK_PREVIEW_FALLBACK = os.getenv("VK_PREVIEW_FALLBACK", "0").strip() in {"1", "true", "True"}
 FFMPEG_BIN = os.getenv("FFMPEG_BIN", "ffmpeg").strip()
+if FFMPEG_BIN == "ffmpeg" and not shutil.which(FFMPEG_BIN):
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        FFMPEG_BIN = get_ffmpeg_exe()
+    except (ImportError, RuntimeError):
+        pass
 FFMPEG_TIMEOUT_SEC = int(os.getenv("FFMPEG_TIMEOUT_SEC", "18"))
 FFMPEG_SEEK_SEC = float(os.getenv("FFMPEG_SEEK_SEC", "3"))
 FFMPEG_SCALE = os.getenv("FFMPEG_SCALE", "1280:-1").strip()
@@ -1166,6 +1173,69 @@ def screenshot_from_m3u8(playback_url: str) -> bytes | None:
     except Exception:
         return None
 
+def kick_segment_frame(url):
+    """Fetch one complete HLS video segment with HTTP, then decode locally."""
+    if not FFMPEG_ENABLED or not ffmpeg_available():
+        log_line("Kick segment: FFmpeg disabled or unavailable")
+        return None
+    headers = {"User-Agent": UA, "Referer": "https://kick.com/"}
+    def read(address, limit):
+        if urlsplit(address).scheme not in ("https", "http"):
+            raise ValueError("unsupported transport")
+        with requests.get(address, headers=headers, timeout=(6,12), stream=True) as r:
+            r.raise_for_status()
+            buf = bytearray()
+            for chunk in r.iter_content(65536):
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise ValueError("media too large")
+            return r.url, bytes(buf)
+    try:
+        base, data = read(url, 512000)
+        lines = data.decode("utf-8-sig").splitlines()
+        variants = []
+        for i,line in enumerate(lines[:-1]):
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                res = re.search(r"RESOLUTION=\d+x(\d+)", line)
+                if res:
+                    variants.append((abs(int(res[1])-480),urljoin(base,lines[i+1].strip())))
+        if variants:
+            base,data = read(min(variants)[1], 512000)
+            lines = data.decode("utf-8-sig").splitlines()
+        if any(l.startswith(("#EXT-X-KEY:", "#EXT-X-BYTERANGE:")) for l in lines):
+            return None  # native HLS reader remains available
+        prefix = None
+        segments = []
+        for l in lines:
+            if l.startswith("#EXT-X-MAP:"):
+                m = re.search(r'URI="([^"]+)"',l)
+                prefix = m[1] if m else None
+            elif l.strip() and not l.startswith("#"):
+                segments.append((prefix,l.strip()))
+        if not segments:
+            return None
+        init,seg = segments[-1]
+        chunk = read(urljoin(base,init), 1000000)[1] if init else b""
+        chunk += read(urljoin(base,seg), 8000000)[1]
+        proc = subprocess.run([FFMPEG_BIN,"-loglevel","error","-protocol_whitelist","pipe",
+            "-i","pipe:0","-frames:v","1","-vf",f"scale={FFMPEG_SCALE}","-threads","1",
+            "-c:v","mjpeg","-f","image2pipe","pipe:1"],input=chunk,capture_output=True,timeout=8)
+        if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+            return proc.stdout
+        log_line("Kick segment received but could not decode frame")
+    except Exception as exc:
+        log_line(f"Kick segment failed: {image_error_detail(exc)}")
+    return None
+
+def kick_preview_urls(sample):
+    url = sample.get("thumb")
+    urls = [url] if url else []
+    # Only this specific, unsigned Kick resize endpoint has a default-size image.
+    if url and re.fullmatch(r"https://web\.kick\.com/api/v1/channels/[0-9]+/thumbnail\.jpeg\?height=[0-9]+", url):
+        urls.insert(0,url.partition("?")[0])
+    urls.extend(sample.get("kick_sizes") or [])
+    return list(dict.fromkeys(urls))
+
 def screenshot_from_m3u8_fast(playback_url: str) -> bytes | None:
     if not FFMPEG_ENABLED or not playback_url or not ffmpeg_available():
         return None
@@ -1285,7 +1355,7 @@ def kick_fetch() -> dict:
         sc = data.get("streamer_channel") or {}
         if isinstance(sc, dict):
             playback_url = playback_url or sc.get("playback_url") or None
-        return {"live": is_live, "title": trim(title, MAX_TITLE_LEN), "category": trim(cat, MAX_GAME_LEN), "viewers": viewers, "thumb": thumb, "created_at": created_at, "playback_url": playback_url}
+        return {"live": is_live, "title": trim(title, MAX_TITLE_LEN), "category": trim(cat, MAX_GAME_LEN), "viewers": viewers, "thumb": thumb, "kick_sizes": re.findall(r"(https://[^\s,]+)\s+\d+w", str(th.get("responsive") or "")) if isinstance(th,dict) else [], "created_at": created_at, "playback_url": playback_url}
     except Exception as e:
         log_line(f"Kick fetch error: {e}")
         return {"live": None, "error": str(e)}
@@ -1715,7 +1785,10 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
         shot = None
         try:
             if source == "kick" and sample.get("playback_url"):
-                shot = screenshot_from_m3u8_fast(sample["playback_url"])
+                shot = recent_shot(source, session, sample)
+                if not shot:
+                    url = sample["playback_url"]
+                    shot = (kick_segment_frame(url) if url.startswith(("https://","http://")) else None) or screenshot_from_m3u8_fast(url)
             elif source == "vk":
                 shot = screenshot_from_vk_page(VK_PUBLIC_URL, command_mode=command)
         except Exception as e:
@@ -1729,7 +1802,7 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
                 continue
             try:
                 deliver(upload, chat_id, thread_id, image, caption, filename=f"live_{ts()}.jpg", **kwargs)
-                if image is shot:
+                if image is shot and image is not cached:
                     remember_shot(source, session, sample, image)
                 return True
             except Exception as e:
@@ -1739,20 +1812,28 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
             thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
         if source == "vk" and not VK_PREVIEW_FALLBACK:
             thumb = None
-        if not thumb:
-            continue
-        try:
-            image = _preview_jpeg(download_image(thumb))
-            deliver(upload, chat_id, thread_id, image, caption, filename=f"preview_{ts()}.jpg", **kwargs)
-            remember_shot(source, session, sample, image)
-            return True
-        except Exception as e:
-            log_line(f"Preview upload {source} failed: {image_error_detail(e)}")
-        try:
-            deliver(send_url, chat_id, thread_id, thumb, caption, **kwargs)
-            return True
-        except Exception as e:
-            log_line(f"Preview URL {source} failed: {image_error_detail(e)}")
+        urls = kick_preview_urls(sample) if source == "kick" else ([thumb] if thumb else [])
+        for url in urls:
+            try:
+                if source == "kick":
+                    with requests.get(url, headers={"User-Agent":UA,"Referer":"https://kick.com/"}, timeout=(3,5)) as r:
+                        r.raise_for_status()
+                        image = _preview_jpeg(r.content)
+                    if not image.startswith((b"\xff\xd8",b"\x89PNG")):
+                        raise ValueError("not a photo")
+                else:
+                    image = _preview_jpeg(download_image(url))
+                deliver(upload, chat_id, thread_id, image, caption, filename=f"preview_{ts()}.jpg", **kwargs)
+                remember_shot(source, session, sample, image)
+                return True
+            except Exception as e:
+                log_line(f"Preview {source} failed: {image_error_detail(e)}")
+        for url in urls[:1]:
+            try:
+                deliver(send_url, chat_id, thread_id, url, caption, **kwargs)
+                return True
+            except Exception as e:
+                log_line(f"Preview URL {source} failed: {image_error_detail(e)}")
     log_line("Live picture unavailable on active platforms; keeping notification for retry")
     return False
 
@@ -1820,6 +1901,7 @@ def deliver_next_photo():
             log_line(f"Photo job {ident}: {image_error_detail(exc)}")
         with photo_db() as db:
             if ok:
+                log_line(f"SENT: Telegram confirmed photo for job {ident}")
                 db.execute("DELETE FROM jobs WHERE id=?", (ident,))
             else:
                 db.execute("UPDATE jobs SET attempts=attempts+1,due=? WHERE id=?",
@@ -2399,7 +2481,7 @@ def main_loop():
                             st_update["last_change_sent_ts"] = current_ts
                             st_update["pending_toggles"] = []
                             save_state(st_update)
-                        log_line(f"SENT: Platform toggle notification: {pending}")
+                        log_line(f"Queued: platform toggle with photo: {pending}")
                     except Exception as e:
                         log_line(f"Platform toggle send error: {e}")
         
@@ -2439,7 +2521,7 @@ def main_loop():
                             st_update = load_state()
                             st_update["last_change_sent_ts"] = current_ts
                             save_state(st_update)
-                        log_line("SENT: Title/category change notification")
+                        log_line("Queued: title/category change with photo")
                     except Exception as e:
                         log_line(f"Change send error: {e}")
         elif any_live and is_first_poll:
