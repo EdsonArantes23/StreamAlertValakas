@@ -1,4 +1,7 @@
 import os
+import sqlite3
+from contextlib import closing, contextmanager
+from html import unescape
 import re
 import json
 import time
@@ -152,7 +155,7 @@ def parse_live_player_page(html):
             "url": f"https://www.youtube.com/watch?v={video_id}"}
 
 
-BOT_BUILD = "2026.11.30-image-url-fix"
+BOT_BUILD = "2026.12.10-live-photo"
 
 # ========== CONFIG (ENV) ==========
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -315,36 +318,32 @@ def ts() -> int:
     return int(time.time())
 
 def _cache_set_snapshot(st: dict, kick: dict, vk: dict, yt: dict = None) -> None:
-    global CACHED_AT_TS, CACHED_KICK, CACHED_VK, CACHED_YT, CACHED_STATE
-    CACHED_AT_TS = ts()
-    CACHED_KICK = dict(kick or {})
-    CACHED_VK = dict(vk or {})
-    CACHED_YT = dict(yt or {})
-    CACHED_STATE = dict(st or {})
+    global STATUS_SNAPSHOT
+    STATUS_SNAPSHOT = (dict(st or {}),dict(kick or {}),dict(vk or {}),dict(yt or {}),ts())
+    PHOTO_WAKE.set()
 
+STATUS_SNAPSHOT = None
 def _cache_get_snapshot():
-    age = ts() - int(CACHED_AT_TS or 0)
-    if CACHED_STATE is None or CACHED_KICK is None or CACHED_VK is None:
+    snap = STATUS_SNAPSHOT
+    if snap is None or ts()-snap[4] > CACHE_MAX_AGE_SEC:
         return None
-    if age > int(CACHE_MAX_AGE_SEC):
-        return None
-    return dict(CACHED_STATE), dict(CACHED_KICK), dict(CACHED_VK), dict(CACHED_YT or {}), age
+    return tuple(dict(item) for item in snap[:4]) + (ts()-snap[4],)
 
-def _shot_cache_set(img: bytes, source: str | None = None) -> None:
-    global CACHED_SHOT_AT_TS, CACHED_SHOT_BYTES, CACHED_SHOT_SOURCE
-    CACHED_SHOT_AT_TS = ts()
-    CACHED_SHOT_BYTES = img
-    CACHED_SHOT_SOURCE = source
+# Immutable entries: no mixing images between sessions or YouTube broadcasts.
+SHOT_ENTRIES = {}
+def media_key(source, session, sample):
+    ident = sample.get("video_id") if source == "yt" else sample.get("created_at")
+    return (session, ident or "")
 
-def _shot_cache_get(source: str | None = None):
-    if source is not None and source != CACHED_SHOT_SOURCE:
-        return None
-    if not CACHED_SHOT_BYTES:
-        return None
-    age = ts() - int(CACHED_SHOT_AT_TS or 0)
-    if age > int(SHOT_CACHE_MAX_AGE_SEC):
-        return None
-    return CACHED_SHOT_BYTES, age
+def remember_shot(source, session, sample, image):
+    if session and image:
+        SHOT_ENTRIES[source] = (media_key(source, session, sample), ts(), image)
+
+def recent_shot(source, session, sample):
+    entry = SHOT_ENTRIES.get(source)
+    if entry and entry[0] == media_key(source, session, sample) and ts()-entry[1] <= SHOT_CACHE_MAX_AGE_SEC:
+        return entry[2]
+    return None
 
 MSK_TZ = timezone(timedelta(hours=3))
 
@@ -1045,6 +1044,7 @@ def tg_send_to(chat_id: int, thread_id: int | None, text: str, reply_to: int | N
         payload["message_thread_id"] = int(thread_id)
     if reply_to is not None:
         payload["reply_to_message_id"] = int(reply_to)
+        payload["allow_sending_without_reply"] = True
     if with_buttons:
         payload["reply_markup"] = get_platform_keyboard(youtube_video_id)
     res = tg_call("sendMessage", payload, timeout=(5, 15))
@@ -1068,22 +1068,24 @@ def tg_send_main_and_maybe_pubg(text: str, st: dict, kick: dict, youtube_video_i
     maybe_send_to_pubg_topic(text, st, kick, youtube_video_id=video_id or "")
 
 def tg_send_photo_url_to(chat_id: int, thread_id: int | None, photo_url: str, caption: str, reply_to: int | None = None, youtube_video_id: str | None = None) -> int:
-    payload = {"chat_id": chat_id, "photo": photo_url, "caption": caption[:1024], "parse_mode": "HTML"}
+    payload = {"chat_id": chat_id, "photo": photo_url, "caption": caption, "parse_mode": "HTML"}
     if thread_id is not None:
         payload["message_thread_id"] = int(thread_id)
     if reply_to is not None:
         payload["reply_to_message_id"] = int(reply_to)
+        payload["allow_sending_without_reply"] = True
     payload["reply_markup"] = get_platform_keyboard(youtube_video_id)
     res = tg_call("sendPhoto", payload, timeout=(5, 25))
     return int(res["message_id"])
 
 def tg_send_photo_upload_to(chat_id: int, thread_id: int | None, image_bytes: bytes, caption: str, filename: str, reply_to: int | None = None, youtube_video_id: str | None = None) -> int:
     url = tg_api_url("sendPhoto")
-    data = {"chat_id": str(chat_id), "caption": caption[:1024], "parse_mode": "HTML"}
+    data = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
     if thread_id is not None:
         data["message_thread_id"] = str(thread_id)
     if reply_to is not None:
         data["reply_to_message_id"] = str(reply_to)
+        data["allow_sending_without_reply"] = "true"
     data["reply_markup"] = json.dumps(get_platform_keyboard(youtube_video_id))
     files = {"photo": (filename, image_bytes)}
     r = http_request_tg("POST", url, data=data, files=files, timeout=(10, 45))
@@ -1113,27 +1115,30 @@ def tg_send_to_cmd(chat_id: int, thread_id: int | None, text: str, reply_to: int
         payload["message_thread_id"] = int(thread_id)
     if reply_to is not None:
         payload["reply_to_message_id"] = int(reply_to)
+        payload["allow_sending_without_reply"] = True
     payload["reply_markup"] = get_platform_keyboard(youtube_video_id)
     res = tg_call("sendMessage", payload, timeout=(4, TG_CMD_SEND_TIMEOUT_SEC))
     return int(res["message_id"])
 
 def tg_send_photo_url_to_cmd(chat_id: int, thread_id: int | None, photo_url: str, caption: str, reply_to: int | None = None, youtube_video_id: str | None = None) -> int:
-    payload = {"chat_id": chat_id, "photo": photo_url, "caption": caption[:1024], "parse_mode": "HTML"}
+    payload = {"chat_id": chat_id, "photo": photo_url, "caption": caption, "parse_mode": "HTML"}
     if thread_id is not None:
         payload["message_thread_id"] = int(thread_id)
     if reply_to is not None:
         payload["reply_to_message_id"] = int(reply_to)
+        payload["allow_sending_without_reply"] = True
     payload["reply_markup"] = get_platform_keyboard(youtube_video_id)
     res = tg_call("sendPhoto", payload, timeout=(4, TG_CMD_PHOTO_URL_TIMEOUT_SEC))
     return int(res["message_id"])
 
 def tg_send_photo_upload_to_cmd(chat_id: int, thread_id: int | None, image_bytes: bytes, caption: str, filename: str, reply_to: int | None = None, youtube_video_id: str | None = None) -> int:
     url = tg_api_url("sendPhoto")
-    data = {"chat_id": str(chat_id), "caption": caption[:1024], "parse_mode": "HTML"}
+    data = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
     if thread_id is not None:
         data["message_thread_id"] = str(thread_id)
     if reply_to is not None:
         data["reply_to_message_id"] = str(reply_to)
+        data["allow_sending_without_reply"] = "true"
     data["reply_markup"] = json.dumps(get_platform_keyboard(youtube_video_id))
     files = {"photo": (filename, image_bytes)}
     r = http_request_tg("POST", url, data=data, files=files, timeout=(6, TG_CMD_PHOTO_UPLOAD_TIMEOUT_SEC))
@@ -1152,7 +1157,7 @@ def ffmpeg_available() -> bool:
 def screenshot_from_m3u8(playback_url: str) -> bytes | None:
     if not FFMPEG_ENABLED or not playback_url or not ffmpeg_available():
         return None
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(FFMPEG_SEEK_SEC), "-i", playback_url, "-vframes", "1", "-vf", f"scale={FFMPEG_SCALE}", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", playback_url, "-vframes", "1", "-vf", f"scale={FFMPEG_SCALE}", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_SEC)
         if p.returncode != 0 or not p.stdout:
@@ -1164,7 +1169,7 @@ def screenshot_from_m3u8(playback_url: str) -> bytes | None:
 def screenshot_from_m3u8_fast(playback_url: str) -> bytes | None:
     if not FFMPEG_ENABLED or not playback_url or not ffmpeg_available():
         return None
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(FFMPEG_SEEK_SEC), "-i", playback_url, "-vframes", "1", "-vf", f"scale={FFMPEG_SCALE}", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", playback_url, "-vframes", "1", "-vf", f"scale={FFMPEG_SCALE}", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=min(int(FFMPEG_TIMEOUT_SEC), int(FFMPEG_CMD_TIMEOUT_SEC)))
         if p.returncode != 0 or not p.stdout:
@@ -1176,16 +1181,14 @@ def screenshot_from_m3u8_fast(playback_url: str) -> bytes | None:
 def screenshot_from_m3u8_fresh(playback_url: str) -> bytes | None:
     if not FFMPEG_ENABLED or not playback_url or not ffmpeg_available():
         return None
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(FFMPEG_SEEK_SEC), "-i", playback_url, "-vframes", "1", "-vf", f"scale={FFMPEG_SCALE}", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", playback_url, "-vframes", "1", "-vf", f"scale={FFMPEG_SCALE}", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=min(int(FFMPEG_TIMEOUT_SEC), int(FFMPEG_CMD_TIMEOUT_SEC)))
         if p.returncode == 0 and p.stdout:
-            _shot_cache_set(p.stdout, "kick")
             return p.stdout
         time.sleep(3)
         p = subprocess.run(cmd, capture_output=True, timeout=min(int(FFMPEG_TIMEOUT_SEC), int(FFMPEG_CMD_TIMEOUT_SEC)))
         if p.returncode == 0 and p.stdout:
-            _shot_cache_set(p.stdout, "kick")
             return p.stdout
         return None
     except Exception:
@@ -1226,7 +1229,6 @@ def screenshot_from_vk_page(page_url: str, command_mode: bool = False) -> bytes 
                    "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
             shot = subprocess.run(cmd, capture_output=True, timeout=min(FFMPEG_TIMEOUT_SEC, FFMPEG_CMD_TIMEOUT_SEC) if command_mode else FFMPEG_TIMEOUT_SEC)
             if shot.returncode == 0 and shot.stdout:
-                _shot_cache_set(shot.stdout, "vk")
                 return shot.stdout
             log_line(f"VK HLS frame failed (ffmpeg exit {shot.returncode})")
         else:
@@ -1691,13 +1693,22 @@ def _preview_jpeg(image: bytes) -> bytes:
 
 def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
                       chat_id: int, thread_id: int | None, reply_to: int | None,
-                      command: bool = False) -> bool:
+                      command: bool = False, session=None, job=None) -> bool:
     """Same image priority and independent fallbacks for every live message."""
     yt = yt or {}
     video_id = yt.get("video_id") or ""
     upload = tg_send_photo_upload_to_cmd if command else tg_send_photo_upload_to
     send_url = tg_send_photo_url_to_cmd if command else tg_send_photo_url_to
     kwargs = {"reply_to": reply_to, "youtube_video_id": video_id}
+    # Avoid cutting an HTML tag or entity inside a long Telegram caption.
+    if len(caption.encode("utf-16-le")) // 2 > 1024:
+        plain = unescape(re.sub(r"<[^>]*>", "", caption))
+        caption = html_escape(plain.encode("utf-16-le")[:2040].decode("utf-16-le", "ignore"), quote=False) + "…"
+    def deliver(fn, *args, **kw):
+        with DELIVERY_LOCK:
+            if job is not None and not job_exists(job):
+                raise CancelledPhoto()
+            return fn(*args, **kw)
     for source, sample in (("kick", kick), ("yt", yt), ("vk", vk)):
         if not sample.get("live"):
             continue
@@ -1709,15 +1720,17 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
                 shot = screenshot_from_vk_page(VK_PUBLIC_URL, command_mode=command)
         except Exception as e:
             log_line(f"Image capture {source} failed: {image_error_detail(e)}")
-        cached = _shot_cache_get(source)
+        cached = recent_shot(source, session, sample)
         candidates = [shot]
-        if cached and cached[0] != shot:
-            candidates.append(cached[0])
+        if cached and cached != shot:
+            candidates.append(cached)
         for image in candidates:
             if not image:
                 continue
             try:
-                upload(chat_id, thread_id, image, caption, filename=f"live_{ts()}.jpg", **kwargs)
+                deliver(upload, chat_id, thread_id, image, caption, filename=f"live_{ts()}.jpg", **kwargs)
+                if image is shot:
+                    remember_shot(source, session, sample, image)
                 return True
             except Exception as e:
                 log_line(f"Image upload {source} failed: {image_error_detail(e)}")
@@ -1730,25 +1743,102 @@ def send_live_picture(caption: str, kick: dict, vk: dict, yt: dict | None,
             continue
         try:
             image = _preview_jpeg(download_image(thumb))
-            upload(chat_id, thread_id, image, caption, filename=f"preview_{ts()}.jpg", **kwargs)
+            deliver(upload, chat_id, thread_id, image, caption, filename=f"preview_{ts()}.jpg", **kwargs)
+            remember_shot(source, session, sample, image)
             return True
         except Exception as e:
             log_line(f"Preview upload {source} failed: {image_error_detail(e)}")
         try:
-            send_url(chat_id, thread_id, thumb, caption, **kwargs)
+            deliver(send_url, chat_id, thread_id, thumb, caption, **kwargs)
             return True
         except Exception as e:
             log_line(f"Preview URL {source} failed: {image_error_detail(e)}")
-    log_line("Live picture unavailable on all active platforms; sending text")
+    log_line("Live picture unavailable on active platforms; keeping notification for retry")
     return False
 
 
-def send_status_with_screen_to(prefix: str, st: dict, kick: dict, vk: dict, chat_id: int, thread_id: int | None, reply_to: int | None, yt: dict = None) -> None:
-    video_id = (yt or {}).get("video_id") or ""
-    caption = build_caption(prefix, st, kick, vk, yt)
-    if not send_live_picture(caption, kick, vk, yt, chat_id, thread_id, reply_to):
-        tg_send_to(chat_id, thread_id, caption, reply_to=reply_to, youtube_video_id=video_id)
-    maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=video_id)
+class CancelledPhoto(Exception):
+    pass
+
+DELIVERY_LOCK = threading.RLock()
+PHOTO_WAKE = threading.Event()
+
+@contextmanager
+def photo_db():
+    with closing(sqlite3.connect(STATE_FILE + ".photos.sqlite3", timeout=10)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, payload TEXT NOT NULL UNIQUE,
+            due INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0)""")
+        yield db
+
+def close_photo_session(session):
+    with DELIVERY_LOCK, photo_db() as db:
+        db.execute("DELETE FROM jobs WHERE session=?", (session,))
+
+def job_exists(job):
+    with photo_db() as db:
+        return bool(db.execute("SELECT 1 FROM jobs WHERE id=?", (job,)).fetchone())
+
+def queue_photo(caption, st, kick, chat, thread, reply, command=False):
+    session = st.get("started_at")
+    if not session:
+        raise ValueError("Missing live session for photo")
+    targets = [(chat, thread)]
+    if not command and (kick.get("category") or "").strip() == PUBG_CATEGORY_MATCH:
+        target = (PUBG_DUPLICATE_CHAT_ID, PUBG_DUPLICATE_TOPIC_ID)
+        if target not in targets:
+            targets.append(target)
+    with photo_db() as db:
+        for dest, topic in targets:
+            payload = json.dumps([caption, dest, topic, reply, command, session], ensure_ascii=False)
+            db.execute("INSERT OR IGNORE INTO jobs(session,payload) VALUES(?,?)", (session,payload))
+    PHOTO_WAKE.set()
+
+def deliver_next_photo():
+    snap = _cache_get_snapshot()
+    if not snap:
+        return False
+    state,k,v,y,_ = snap
+    session = state.get("started_at")
+    if not session or not any(p.get("live") for p in (k,v,y)):
+        return False
+    with photo_db() as db:
+        rows = db.execute("SELECT id,payload,due,attempts FROM jobs WHERE session=? ORDER BY id", (session,)).fetchall()
+    blocked = set()
+    for ident,payload,due,attempts in rows:
+        caption,chat,topic,reply,command,_ = json.loads(payload)
+        lane = (chat,topic,command)
+        if lane in blocked:
+            continue
+        blocked.add(lane)
+        if due > ts():
+            continue
+        try:
+            ok = send_live_picture(caption,k,v,y,chat,topic,reply,command,session,ident)
+        except Exception as exc:
+            ok = False
+            log_line(f"Photo job {ident}: {image_error_detail(exc)}")
+        with photo_db() as db:
+            if ok:
+                db.execute("DELETE FROM jobs WHERE id=?", (ident,))
+            else:
+                db.execute("UPDATE jobs SET attempts=attempts+1,due=? WHERE id=?",
+                           (ts()+min(30, 5*(attempts+1)), ident))
+        return True
+    return False
+
+def photo_worker():
+    while True:
+        try:
+            if deliver_next_photo():
+                continue
+        except Exception as exc:
+            log_line(f"Photo queue: {image_error_detail(exc)}")
+        PHOTO_WAKE.wait(2)
+        PHOTO_WAKE.clear()
+
+def send_status_with_screen_to(prefix, st, kick, vk, chat_id, thread_id, reply_to, yt=None):
+    queue_photo(build_caption(prefix,st,kick,vk,yt), st,kick,chat_id,thread_id,reply_to)
 
 def build_change_caption(st: dict, kick: dict, vk: dict, kick_title_changed: bool, kick_cat_changed: bool, vk_title_changed: bool, vk_cat_changed: bool, yt: dict = None, yt_title_changed: bool = False) -> str:
     lines: list[str] = []
@@ -1818,40 +1908,11 @@ def build_change_caption(st: dict, kick: dict, vk: dict, kick_title_changed: boo
     lines.append(f"🔗 {yt_url}")
     return "\n".join(lines)
 
-def send_caption_with_screen(caption: str, st: dict, kick: dict, vk: dict, yt: dict = None) -> None:
-    video_id = (yt or {}).get("video_id") or ""
-    if send_live_picture(caption, kick, vk, yt, GROUP_ID, TOPIC_ID, None):
-        maybe_send_to_pubg_topic(caption, st, kick, youtube_video_id=video_id)
-    else:
-        tg_send_main_and_maybe_pubg(caption, st, kick, youtube_video_id=video_id)
+def send_caption_with_screen(caption, st, kick, vk, yt=None):
+    queue_photo(caption, st, kick, GROUP_ID, TOPIC_ID, None)
 
-
-def send_status_with_screen_to_cmd(prefix: str, st: dict, kick: dict, vk: dict, chat_id: int, thread_id: int | None, reply_to: int | None, yt: dict = None) -> None:
-    caption = build_caption(prefix, st, kick, vk, yt)
-    if not send_live_picture(caption, kick, vk, yt, chat_id, thread_id, reply_to, command=True):
-        tg_send_to_cmd(chat_id, thread_id, caption, reply_to=reply_to,
-                       youtube_video_id=(yt or {}).get("video_id") or "")
-
-STATUS_REPLY_SLOTS = threading.BoundedSemaphore(2)
-
-def dispatch_status_reply(prefix: str, st: dict, kick: dict, vk: dict, chat_id: int, thread_id: int | None, reply_to: int | None, yt: dict = None) -> None:
-    """Keep Telegram polling responsive while up to two workers retrieve pictures."""
-    if not STATUS_REPLY_SLOTS.acquire(blocking=False):
-        tg_send_to_cmd(chat_id, thread_id, build_caption(prefix, st, kick, vk, yt),
-            reply_to=reply_to, youtube_video_id=(yt or {}).get("video_id") or "")
-        return
-    def reply():
-        try:
-            send_status_with_screen_to_cmd(prefix, st, kick, vk, chat_id, thread_id, reply_to, yt=yt)
-        except Exception as e:
-            log_line(f"Status reply worker failed: {e}")
-        finally:
-            STATUS_REPLY_SLOTS.release()
-    try:
-        threading.Thread(target=reply, daemon=True).start()
-    except Exception:
-        STATUS_REPLY_SLOTS.release()
-        raise
+def dispatch_status_reply(prefix, st, kick, vk, chat_id, thread_id, reply_to, yt=None):
+    queue_photo(build_caption(prefix,st,kick,vk,yt), st,kick,chat_id,thread_id,reply_to,True)
 
 def send_status_with_screen(prefix: str, st: dict, kick: dict, vk: dict, yt: dict = None) -> None:
     send_status_with_screen_to(prefix, st, kick, vk, GROUP_ID, TOPIC_ID, reply_to=None, yt=yt)
@@ -2179,6 +2240,12 @@ def main_loop():
         stats_tick(st, kick0, vk0, any_live0, now_ts=ts(), yt=yt0)
         save_state(st)
     
+    with DELIVERY_LOCK, photo_db() as db:
+        if any_live0:
+            db.execute("DELETE FROM jobs WHERE session != ?", (st.get("started_at") or "",))
+        elif not initial_unknown and not st.get("started_at"):
+            db.execute("DELETE FROM jobs")
+        _cache_set_snapshot(st,kick0,vk0,yt0)
     # Send startup ping
     with STATE_LOCK:
         st = load_state()
@@ -2297,7 +2364,7 @@ def main_loop():
                     st_update["last_platform_toggle_ts"] = current_ts
                     st_update["pending_start"] = False
                     save_state(st_update)
-                log_line("SENT: Stream start notification")
+                log_line("Queued: stream start with photo")
             except Exception as e:
                 log_line(f"Start send error: {e}")
     
@@ -2451,6 +2518,7 @@ def main_loop():
                     st_end["end_sent_for_started_at"] = st_end.get("started_at")
                     st_end["end_sent_ts"] = ts()
                 end_text = build_end_text(st_end)
+                close_photo_session(st_end.get("started_at"))
                 tg_send_main_and_maybe_pubg(end_text, st_end, kick)
                 with STATE_LOCK:
                     st_end2 = load_state()
@@ -2563,20 +2631,20 @@ def screenshot_refresher_forever() -> None:
             if kick.get("live"):
                 img = screenshot_from_m3u8_fast(kick.get("playback_url"))
                 if img:
-                    _shot_cache_set(img, "kick")
+                    remember_shot("kick", _st.get("started_at"), kick, img)
                     time.sleep(max(2, int(SHOT_REFRESH_SEC)))
                     continue
             if vk.get("live"):
                 img = screenshot_from_vk_page(VK_PUBLIC_URL)
                 if img:
-                    _shot_cache_set(img, "vk")
+                    remember_shot("vk", _st.get("started_at"), vk, img)
                     time.sleep(max(2, int(SHOT_REFRESH_SEC)))
                     continue
             if yt.get("live") and yt.get("thumb"):
                 try:
                     img = download_image(yt["thumb"])
                     if img:
-                        _shot_cache_set(img, "yt")
+                        remember_shot("yt", _st.get("started_at"), yt, img)
                 except Exception:
                     pass
             time.sleep(max(2, int(SHOT_REFRESH_SEC)))
@@ -2599,6 +2667,7 @@ def main():
     if COMMANDS_ENABLED:
         threading.Thread(target=commands_loop_forever, daemon=True).start()
         threading.Thread(target=commands_watchdog_forever, daemon=True).start()
+    threading.Thread(target=photo_worker, daemon=True).start()
     threading.Thread(target=screenshot_refresher_forever, daemon=True).start()
     main_loop_forever()
 
